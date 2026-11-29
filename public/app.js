@@ -1,6 +1,7 @@
 import { HABIT_ICONS, UI_ICONS, COLORS } from './icons.js';
 import { createStatsView } from './stats.js';
 import * as Native from './native.js';
+import { createDetailView, scheduleLabel } from './detail.js';
 
 // ---------- date helpers (local calendar dates as YYYY-MM-DD) ----------
 const pad = (n) => String(n).padStart(2, '0');
@@ -86,6 +87,7 @@ async function refresh() {
   state.summary = s;
   render();
   if (Native.isNative) Native.syncReminders(h.habits).catch((e) => console.warn('reminder sync failed', e));
+  if (detail.isOpen()) await detail.reload();
   if (state.view === 'stats') await stats.load();
 }
 
@@ -156,10 +158,10 @@ function renderCard(h) {
   const card = el('article', { class: 'card', style: `--c:${h.color}`, 'data-id': h.id });
   const head = el('div', { class: 'card-head' });
   head.append(
-    el('button', { class: 'h-icon', title: 'Edit habit', 'aria-label': `Edit ${h.name}`, onclick: () => openHabitDialog(h) },
+    el('button', { class: 'h-icon', title: 'Open habit', 'aria-label': `Open ${h.name}`, onclick: () => detail.open(h.id) },
       HABIT_ICONS[h.icon] || HABIT_ICONS.check),
-    el('div', { class: 'h-text' },
-      `<p class="h-name">${esc(h.name)}</p><div class="h-streak">${streakText(h)}${h.frequency === 'weekly' ? ` · ${h.target_per_week}×/week` : ''}${h.reminder_time ? ` <span class="h-bell" title="Reminder at ${h.reminder_time}">${UI_ICONS.bell}${h.reminder_time}</span>` : ''}</div>`),
+    el('div', { class: 'h-text', role: 'button', tabindex: '0', title: 'Open habit', onclick: () => detail.open(h.id), onkeydown: (e) => { if (e.key === 'Enter') detail.open(h.id); } },
+      `<p class="h-name">${esc(h.name)}</p><div class="h-streak">${streakText(h)}${h.frequency === 'weekly' || (h.schedule_days || '1111111') !== '1111111' ? ` · ${scheduleLabel(h)}` : ''}${h.attachmentCount ? ` <span class="h-bell" title="${h.attachmentCount} attachment(s)">${UI_ICONS.camera}${h.attachmentCount}</span>` : ''}${h.reminder_time ? ` <span class="h-bell" title="Reminder at ${h.reminder_time}">${UI_ICONS.bell}${h.reminder_time}</span>` : ''}</div>`),
   );
   const actions = el('div', { class: 'h-actions' });
   actions.append(
@@ -186,6 +188,7 @@ function renderCard(h) {
       else if (c.beforeStart && !c.done) cls.push('pre');
       if (c.date === state.selected) cls.push('sel');
       if (c.note) cls.push('note');
+      if (c.off && !c.done) cls.push('off');
       heat.append(el('button', {
         class: cls.join(' '),
         title: `${prettyDate(c.date)} ${c.date.slice(0, 4)}${c.done ? ' ✓' : ''}`,
@@ -337,13 +340,33 @@ function renderPickers() {
 
 function syncTargetField() {
   $('.target-field').style.display = formHabit.frequency.value === 'weekly' ? '' : 'none';
+  $('#schedule-field').hidden = formHabit.frequency.value !== 'days';
+}
+
+let pickSchedule = '1111100'.split('');
+function renderScheduleChips() {
+  const wrap = $('#schedule-chips');
+  wrap.innerHTML = '';
+  DAYS.forEach((d, i) => {
+    wrap.append(el('button', {
+      type: 'button', class: pickSchedule[i] === '1' ? 'sel' : '', 'aria-pressed': pickSchedule[i] === '1' ? 'true' : 'false', title: d,
+      onclick: () => {
+        pickSchedule[i] = pickSchedule[i] === '1' ? '0' : '1';
+        if (!pickSchedule.includes('1')) pickSchedule[i] = '1'; // keep at least one day
+        renderScheduleChips();
+      },
+    }, d.slice(0, 2)));
+  });
 }
 
 function openHabitDialog(h = null) {
   state.editing = h;
   $('#habit-dlg-title').textContent = h ? 'Edit habit' : 'New habit';
   formHabit.name.value = h?.name || '';
-  formHabit.frequency.value = h?.frequency || 'daily';
+  const mask = h?.schedule_days || '1111111';
+  formHabit.frequency.value = h?.frequency === 'weekly' ? 'weekly' : mask !== '1111111' ? 'days' : 'daily';
+  pickSchedule = (mask === '1111111' ? '1111100' : mask).split('');
+  renderScheduleChips();
   formHabit.target_per_week.value = h?.target_per_week || 3;
   pick = { icon: h?.icon || 'check', color: h?.color || COLORS[state.habits.length % COLORS.length] };
   $('#btn-delete').hidden = !h;
@@ -380,9 +403,11 @@ formHabit.reminder_on.addEventListener('change', syncReminder);
 
 formHabit.addEventListener('submit', (e) => {
   e.preventDefault();
+  const freq = formHabit.frequency.value;
   const body = {
     name: formHabit.name.value,
-    frequency: formHabit.frequency.value,
+    frequency: freq === 'weekly' ? 'weekly' : 'daily',
+    schedule_days: freq === 'days' ? pickSchedule.join('') : '1111111',
     target_per_week: Number(formHabit.target_per_week.value),
     icon: pick.icon,
     color: pick.color,
@@ -404,6 +429,7 @@ $('#btn-delete').addEventListener('click', () => {
   guard(async () => {
     await api('DELETE', `api/habits/${h.id}`);
     dlgHabit.close();
+    detail.close();
     await refresh();
     toast('Habit deleted');
   });
@@ -520,6 +546,7 @@ window.addEventListener('resize', () => {
 document.addEventListener('keydown', (e) => {
   if (e.metaKey || e.ctrlKey || e.altKey) return;
   if (e.target.closest('input, textarea, select, [contenteditable]') || document.querySelector('dialog[open]')) return;
+  if (detail.isOpen()) { if (e.key === 'Escape') detail.back(); return; }
   const k = e.key;
   if (k === 'n' || k === 'N') { e.preventDefault(); openHabitDialog(); }
   else if (k === 't' || k === 'T') { goToday(); }
@@ -682,6 +709,7 @@ if (Native.isNative) {
     onBack: () => {
       const open = document.querySelector('dialog[open]');
       if (open) { open.close(); return true; }
+      if (detail.back()) return true;
       if (document.querySelector('#connect')) return false;
       if (state.view === 'stats') { setView('habits'); return true; }
       if (state.selected !== todayKey()) { goToday(); return true; }
@@ -696,6 +724,25 @@ const stats = createStatsView({
   root: $('#view-stats'),
   getToday: () => state.today,
   onPickDate: (date) => { setView('habits'); selectDate(date); },
+});
+
+const detail = createDetailView({
+  api,
+  getSelected: () => state.selected,
+  getToday: () => state.today,
+  openNote: (h) => openNoteDialog(h),
+  openEdit: (h) => openHabitDialog(h),
+  deleteHabit: async (h) => {
+    if (!confirm(`Delete "${h.name}" and all its history?`)) return false;
+    await api('DELETE', `api/habits/${h.id}`);
+    detail.close();
+    await refresh();
+    toast('Habit deleted');
+    return true;
+  },
+  showStats: (id) => { setView('stats'); guard(() => stats.showHabit(id)); },
+  onChanged: () => refresh(),
+  toast,
 });
 
 function applyView() {

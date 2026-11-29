@@ -220,5 +220,8 @@ export function createStatsView({ api, root, getToday, onPickDate }) {
     root.append(ov, chips, grid);
   }
 
-  return { load, hideTip };
+  /** Open the stats view scoped to one habit. */
+  function showHabit(id) { st.scope = String(id); return load(); }
+
+  return { load, hideTip, showHabit };
 }

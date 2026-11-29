@@ -20,7 +20,7 @@ function localToday() {
 
 function createApp(db, push = null) {
   const app = express();
-  app.use(express.json({ limit: '2mb' }));
+  app.use(express.json({ limit: '25mb' }));
 
   // CORS for the Android app, whose pages are served from its own origin
   // (https://localhost inside the Capacitor WebView). Extra origins: ALLOWED_ORIGINS=a,b
@@ -48,10 +48,10 @@ function createApp(db, push = null) {
     habit: db.prepare('SELECT * FROM habits WHERE id = ?'),
     completionsFor: db.prepare('SELECT date FROM completions WHERE habit_id = ?'),
     notesFor: db.prepare('SELECT date FROM notes WHERE habit_id = ?'),
-    insertHabit: db.prepare(`INSERT INTO habits (name, icon, color, frequency, target_per_week, reminder_time, reminder_days, sort_order, created_at)
-      VALUES (@name, @icon, @color, @frequency, @target_per_week, @reminder_time, @reminder_days, @sort_order, @created_at)`),
+    insertHabit: db.prepare(`INSERT INTO habits (name, icon, color, frequency, target_per_week, schedule_days, reminder_time, reminder_days, sort_order, created_at)
+      VALUES (@name, @icon, @color, @frequency, @target_per_week, @schedule_days, @reminder_time, @reminder_days, @sort_order, @created_at)`),
     updateHabit: db.prepare(`UPDATE habits SET name=@name, icon=@icon, color=@color, frequency=@frequency,
-      target_per_week=@target_per_week, reminder_time=@reminder_time, reminder_days=@reminder_days WHERE id=@id`),
+      target_per_week=@target_per_week, schedule_days=@schedule_days, reminder_time=@reminder_time, reminder_days=@reminder_days WHERE id=@id`),
     deleteHabit: db.prepare('DELETE FROM habits WHERE id = ?'),
     maxOrder: db.prepare('SELECT COALESCE(MAX(sort_order), 0) AS m FROM habits'),
     addCompletion: db.prepare('INSERT OR IGNORE INTO completions (habit_id, date) VALUES (?, ?)'),
@@ -85,7 +85,10 @@ function createApp(db, push = null) {
       ? merged.reminder_time : null;
     const reminder_days = typeof merged.reminder_days === 'string' && /^[01]{7}$/.test(merged.reminder_days)
       ? merged.reminder_days : '1111111';
-    return { value: { name, icon, color, frequency, target_per_week: target, reminder_time, reminder_days } };
+    let schedule_days = typeof merged.schedule_days === 'string' && /^[01]{7}$/.test(merged.schedule_days)
+      ? merged.schedule_days : '1111111';
+    if (schedule_days === '0000000') schedule_days = '1111111';
+    return { value: { name, icon, color, frequency, target_per_week: target, schedule_days, reminder_time, reminder_days } };
   }
 
   function getHabitOr404(req, res) {
@@ -102,6 +105,8 @@ function createApp(db, push = null) {
     return raw && S.isValidDate(raw) ? raw : localToday();
   }
 
+  const attCount = db.prepare('SELECT COUNT(*) AS n FROM attachments WHERE habit_id = ? AND date = ?');
+
   app.get('/healthz', (_req, res) => res.json({ ok: true }));
 
   app.get('/api/habits', (req, res) => {
@@ -117,9 +122,10 @@ function createApp(db, push = null) {
         due: S.isDue(habit, doneSet, date),
         hasNote: notes.has(date),
         noteText: notes.has(date) ? q.getNote.get(habit.id, date).text : '',
+        attachmentCount: attCount.get(habit.id, date).n,
         streak,
         streakUnit: unit,
-        heatmap: S.buildHeatmap(doneSet, date > today ? date : today, today, habit.created_at.slice(0, 10), weeks)
+        heatmap: S.buildHeatmap(doneSet, date > today ? date : today, today, habit.created_at.slice(0, 10), weeks, habit)
           .map((col) => col.map((c) => ({ ...c, note: notes.has(c.date) }))),
       };
     });
@@ -162,7 +168,7 @@ function createApp(db, push = null) {
         target_per_week: habit.target_per_week,
         currentStreak: cur.streak,
         streakUnit: habit.frequency === 'weekly' ? 'weeks' : 'days',
-        bestStreak: S.computeBestStreak(habit, doneSet),
+        bestStreak: S.computeBestStreak(habit, doneSet, today),
         score: S.habitScore(habit, doneSet, today),
         total: [...doneSet].filter((d) => d <= today).length,
         rate7: S.rateInRange(habit, doneSet, today, 7),
@@ -293,6 +299,79 @@ function createApp(db, push = null) {
     res.json({ sent });
   });
 
+  // ---------- habit detail: stats, achievements, timeline, month ----------
+  app.get('/api/habits/:id/detail', (req, res) => {
+    const habit = getHabitOr404(req, res);
+    if (!habit) return;
+    const today = resolveDate(req.query.today);
+    const date = req.query.date && S.isValidDate(req.query.date) ? req.query.date : today;
+    const doneSet = new Set(q.completionsFor.all(habit.id).map((r) => r.date));
+    const cur = S.computeStreak(habit, doneSet, today);
+    const achievements = S.streakMilestones(habit, doneSet, today);
+    const first = [...doneSet].sort()[0];
+    const started = first && first < habit.created_at.slice(0, 10) ? first : habit.created_at.slice(0, 10);
+    const lastDone = [...doneSet].filter((d) => d <= today).sort().pop() || null;
+    const timeline = [{ type: 'start', date: started }];
+    for (const a of achievements) if (a.date) timeline.push({ type: 'achievement', threshold: a.threshold, unit: a.unit, date: a.date });
+    if (cur.streak > 0) timeline.push({ type: 'ongoing', streak: cur.streak, unit: cur.unit, date: lastDone });
+    timeline.sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : (a.type === 'ongoing' ? -1 : 1)));
+    res.json({
+      habit,
+      date,
+      today,
+      done: doneSet.has(date),
+      scheduled: S.isScheduled(habit, date),
+      currentStreak: cur.streak,
+      streakUnit: habit.frequency === 'weekly' ? 'weeks' : 'days',
+      bestStreak: S.computeBestStreak(habit, doneSet, today),
+      score: S.habitScore(habit, doneSet, today),
+      total: [...doneSet].filter((d) => d <= today).length,
+      achievements,
+      timeline,
+      completions: [...doneSet].sort(),
+      note: q.getNote.get(habit.id, date)?.text || '',
+      attachments: attQ.listFor.all(habit.id, date),
+    });
+  });
+
+  // ---------- photo / audio attachments (sent as base64 JSON so any client transport works) ----------
+  const ATTACH_KINDS = new Set(['photo', 'audio']);
+  const attQ = {
+    listFor: db.prepare('SELECT id, kind, mime, created_at, length(data) AS size FROM attachments WHERE habit_id = ? AND date = ? ORDER BY id'),
+    get: db.prepare('SELECT * FROM attachments WHERE id = ?'),
+    insert: db.prepare('INSERT INTO attachments (habit_id, date, kind, mime, data, created_at) VALUES (?, ?, ?, ?, ?, ?)'),
+    del: db.prepare('DELETE FROM attachments WHERE id = ?'),
+  };
+
+  app.post('/api/habits/:id/attachments/:date', (req, res) => {
+    const habit = getHabitOr404(req, res);
+    if (!habit) return;
+    if (!S.isValidDate(req.params.date)) return bad(res, 'invalid date');
+    const { kind, mime, data } = req.body || {};
+    if (!ATTACH_KINDS.has(kind)) return bad(res, 'kind must be photo or audio');
+    if (typeof mime !== 'string' || !/^(image|audio)\/[\w.+-]+(;.*)?$/.test(mime)) return bad(res, 'invalid mime type');
+    if (typeof data !== 'string' || !data) return bad(res, 'missing data');
+    const buf = Buffer.from(data, 'base64');
+    if (buf.length > 15 * 1024 * 1024) return bad(res, 'file too large (max 15 MB)');
+    const info = attQ.insert.run(habit.id, req.params.date, kind, mime, buf, new Date().toISOString());
+    res.status(201).json({ id: info.lastInsertRowid, kind, mime, size: buf.length });
+  });
+
+  app.get('/api/attachments/:id', (req, res) => {
+    const a = attQ.get.get(parseInt(req.params.id, 10));
+    if (!a) return res.status(404).json({ error: 'not found' });
+    if (req.query.raw) {
+      res.setHeader('Content-Type', a.mime);
+      return res.end(Buffer.from(a.data));
+    }
+    res.json({ id: a.id, kind: a.kind, mime: a.mime, data: Buffer.from(a.data).toString('base64') });
+  });
+
+  app.delete('/api/attachments/:id', (req, res) => {
+    attQ.del.run(parseInt(req.params.id, 10));
+    res.status(204).end();
+  });
+
   // Backup / restore
   app.get('/api/export', (_req, res) => {
     res.setHeader('Content-Disposition', `attachment; filename="habits-${localToday()}.json"`);
@@ -302,6 +381,8 @@ function createApp(db, push = null) {
       habits: db.prepare('SELECT * FROM habits').all(),
       completions: db.prepare('SELECT * FROM completions').all(),
       notes: db.prepare('SELECT * FROM notes').all(),
+      attachments: db.prepare('SELECT * FROM attachments').all()
+        .map((a) => ({ ...a, data: Buffer.from(a.data).toString('base64') })),
     });
   });
 
@@ -312,8 +393,8 @@ function createApp(db, push = null) {
     }
     const tx = db.transaction(() => {
       db.exec('DELETE FROM notes; DELETE FROM completions; DELETE FROM habits;');
-      const ins = db.prepare(`INSERT INTO habits (id, name, icon, color, frequency, target_per_week, reminder_time, reminder_days, archived, sort_order, created_at)
-        VALUES (@id, @name, @icon, @color, @frequency, @target_per_week, @reminder_time, @reminder_days, @archived, @sort_order, @created_at)`);
+      const ins = db.prepare(`INSERT INTO habits (id, name, icon, color, frequency, target_per_week, schedule_days, reminder_time, reminder_days, archived, sort_order, created_at)
+        VALUES (@id, @name, @icon, @color, @frequency, @target_per_week, @schedule_days, @reminder_time, @reminder_days, @archived, @sort_order, @created_at)`);
       for (const h of data.habits) {
         const { error, value } = validateHabitBody(h);
         if (error) throw new Error(`invalid habit: ${error}`);
@@ -327,6 +408,13 @@ function createApp(db, push = null) {
       }
       for (const c of data.completions) {
         if (S.isValidDate(c.date)) q.addCompletion.run(c.habit_id, c.date);
+      }
+      const insAtt = db.prepare(`INSERT INTO attachments (habit_id, date, kind, mime, data, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)`);
+      for (const a of data.attachments || []) {
+        if (S.isValidDate(a.date) && ATTACH_KINDS.has(a.kind) && typeof a.data === 'string') {
+          insAtt.run(a.habit_id, a.date, a.kind, String(a.mime || ''), Buffer.from(a.data, 'base64'), a.created_at || new Date().toISOString());
+        }
       }
       for (const n of data.notes || []) {
         if (S.isValidDate(n.date) && typeof n.text === 'string') q.upsertNote.run(n.habit_id, n.date, n.text);

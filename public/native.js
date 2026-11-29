@@ -148,6 +148,7 @@ export function planReminders(habits, now = new Date(), days = 14) {
       if (at <= now) continue;
       const dow = (at.getDay() + 6) % 7;
       if (daysMask[dow] !== '1') continue;
+      if (h.frequency !== 'weekly' && (h.schedule_days || '1111111')[dow] !== '1') continue;
       const key = keyOf(at);
       if (done.has(key)) continue;
       if (h.frequency === 'weekly') {

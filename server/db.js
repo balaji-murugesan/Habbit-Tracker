@@ -44,6 +44,16 @@ function openDb(dbPath = process.env.DB_PATH || path.join(__dirname, '..', 'data
       keys_json TEXT NOT NULL,
       created_at TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS attachments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      habit_id INTEGER NOT NULL REFERENCES habits(id) ON DELETE CASCADE,
+      date TEXT NOT NULL,
+      kind TEXT NOT NULL CHECK (kind IN ('photo', 'audio')),
+      mime TEXT NOT NULL,
+      data BLOB NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS attachments_habit_date ON attachments (habit_id, date);
     CREATE TABLE IF NOT EXISTS reminder_log (
       habit_id INTEGER NOT NULL REFERENCES habits(id) ON DELETE CASCADE,
       date TEXT NOT NULL,
@@ -54,6 +64,7 @@ function openDb(dbPath = process.env.DB_PATH || path.join(__dirname, '..', 'data
   // Migrations for databases created by earlier versions.
   const cols = new Set(db.prepare('PRAGMA table_info(habits)').all().map((c) => c.name));
   if (!cols.has('reminder_time')) db.exec('ALTER TABLE habits ADD COLUMN reminder_time TEXT');
+  if (!cols.has('schedule_days')) db.exec("ALTER TABLE habits ADD COLUMN schedule_days TEXT NOT NULL DEFAULT '1111111'");
   if (!cols.has('reminder_days')) db.exec("ALTER TABLE habits ADD COLUMN reminder_days TEXT NOT NULL DEFAULT '1111111'");
 
   return db;

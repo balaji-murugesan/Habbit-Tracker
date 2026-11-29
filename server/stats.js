@@ -33,6 +33,22 @@ function isValidDate(s) {
   return typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s) && fmtDate(parseDate(s)) === s;
 }
 
+const dow = (s) => (parseDate(s).getUTCDay() + 6) % 7; // Mon=0..Sun=6
+
+/** Daily habits can be limited to certain weekdays (schedule_days, 7 chars Mon..Sun).
+ *  Weekly habits are "scheduled" every day (any day counts toward the target). */
+function isScheduled(habit, date) {
+  if (habit.frequency === 'weekly') return true;
+  const mask = habit.schedule_days || '1111111';
+  return mask[dow(date)] === '1';
+}
+
+function firstDay(habit, doneSet) {
+  let earliest = habit.created_at.slice(0, 10);
+  for (const d of doneSet) if (d < earliest) earliest = d;
+  return earliest;
+}
+
 function countInWeek(doneSet, ws) {
   let n = 0;
   for (let i = 0; i < 7; i++) if (doneSet.has(addDays(ws, i))) n++;
@@ -59,10 +75,16 @@ function computeStreak(habit, doneSet, today) {
     return { streak, unit: streak === 1 ? 'week' : 'weeks' };
   }
 
-  let d = doneSet.has(today) ? today : addDays(today, -1);
+  // Walk back over scheduled days; unscheduled days neither count nor break the streak.
+  // Today only counts once done (it isn't over yet).
+  const start = firstDay(habit, doneSet);
+  let d = isScheduled(habit, today) && !doneSet.has(today) ? addDays(today, -1) : today;
   let streak = 0;
-  while (doneSet.has(d)) {
-    streak++;
+  while (d >= start) {
+    if (isScheduled(habit, d)) {
+      if (!doneSet.has(d)) break;
+      streak++;
+    }
     d = addDays(d, -1);
   }
   return { streak, unit: streak === 1 ? 'day' : 'days' };
@@ -74,14 +96,14 @@ function isDue(habit, doneSet, date) {
     const target = Math.max(1, habit.target_per_week || 1);
     return !doneSet.has(date) && countInWeek(doneSet, weekStart(date)) < target;
   }
-  return !doneSet.has(date);
+  return isScheduled(habit, date) && !doneSet.has(date);
 }
 
 /**
  * Heatmap: `weeks` columns × 7 rows (Mon..Sun), the last column being the week of `endDate`.
  * Returns array of columns, each an array of 7 cells { date, done, future, beforeStart }.
  */
-function buildHeatmap(doneSet, endDate, today, createdDate, weeks = 25) {
+function buildHeatmap(doneSet, endDate, today, createdDate, weeks = 25, habit = null) {
   const lastWs = weekStart(endDate);
   const firstWs = addDays(lastWs, -7 * (weeks - 1));
   const cols = [];
@@ -95,6 +117,7 @@ function buildHeatmap(doneSet, endDate, today, createdDate, weeks = 25) {
         done: doneSet.has(date),
         future: date > today,
         beforeStart: date < createdDate,
+        off: habit ? !isScheduled(habit, date) : false,
       });
     }
     cols.push(col);
@@ -137,11 +160,15 @@ function habitScore(habit, doneSet, today) {
     return Math.min(1, achieved / expected);
   }
 
-  let expected = diffDays(earliest, today) + 1;
-  // Today isn't over yet: don't penalise if it's not done.
-  if (!doneSet.has(today)) expected -= 1;
+  // Only scheduled days are expected. Today isn't over yet: don't penalise if it's not done.
+  let expected = 0;
+  let got = 0;
+  for (let d = earliest; d <= today; d = addDays(d, 1)) {
+    if (!isScheduled(habit, d)) continue;
+    if (doneSet.has(d)) { expected++; got++; } else if (d < today) expected++;
+  }
   if (expected <= 0) return null;
-  return Math.min(1, doneCount / expected);
+  return Math.min(1, got / expected);
 }
 
 function overallScore(habitsWithSets, today) {
@@ -167,7 +194,7 @@ function dayProgress(habitsWithSets, date) {
       for (let d = ws; d <= date; d = addDays(d, 1)) if (doneSet.has(d)) byDay++;
       applicable++;
       if (doneSet.has(date) || byDay >= target) done++;
-    } else {
+    } else if (isScheduled(habit, date) || doneSet.has(date)) {
       applicable++;
       if (doneSet.has(date)) done++;
     }
@@ -177,7 +204,7 @@ function dayProgress(habitsWithSets, date) {
 
 
 /** Longest run ever: consecutive days (daily) or consecutive target-meeting weeks (weekly). */
-function computeBestStreak(habit, doneSet) {
+function computeBestStreak(habit, doneSet, today = null) {
   if (doneSet.size === 0) return 0;
   const dates = [...doneSet].sort();
   if (habit.frequency === 'weekly') {
@@ -197,11 +224,13 @@ function computeBestStreak(habit, doneSet) {
     }
     return best;
   }
-  let best = 1;
-  let run = 1;
-  for (let i = 1; i < dates.length; i++) {
-    run = diffDays(dates[i - 1], dates[i]) === 1 ? run + 1 : 1;
-    if (run > best) best = run;
+  // Scan scheduled days; a missed scheduled day resets the run (today never does).
+  const end = today && today > dates[dates.length - 1] ? today : dates[dates.length - 1];
+  let best = 0;
+  let run = 0;
+  for (let d = dates[0]; d <= end; d = addDays(d, 1)) {
+    if (!isScheduled(habit, d)) continue;
+    if (doneSet.has(d)) { run++; if (run > best) best = run; } else if (d !== today) run = 0;
   }
   return best;
 }
@@ -218,13 +247,20 @@ function rateInRange(habit, doneSet, today, days) {
   if (start > today) return null;
   const span = diffDays(start, today) + 1;
   let done = 0;
-  for (let d = start; d <= today; d = addDays(d, 1)) if (doneSet.has(d)) done++;
+  let scheduled = 0;
+  for (let d = start; d <= today; d = addDays(d, 1)) {
+    if (doneSet.has(d)) done++;
+    if (isScheduled(habit, d)) scheduled++;
+  }
   if (habit.frequency === 'weekly') {
     const target = Math.max(1, habit.target_per_week || 1);
     const expected = (span / 7) * target;
     return Math.min(1, done / Math.max(1, expected));
   }
-  return done / span;
+  if (scheduled === 0) return null;
+  let doneScheduled = 0;
+  for (let d = start; d <= today; d = addDays(d, 1)) if (doneSet.has(d) && isScheduled(habit, d)) doneScheduled++;
+  return Math.min(1, doneScheduled / scheduled);
 }
 
 /** Completion counts per weekday, Mon=0..Sun=6, over dates <= today. */
@@ -248,7 +284,52 @@ function weeklyCounts(doneSet, today, weeks = 12) {
   return out;
 }
 
+const MILESTONES = {
+  days: [3, 7, 14, 21, 30, 50, 75, 100, 150, 200, 365, 500],
+  weeks: [1, 2, 4, 6, 8, 12, 20, 26, 52, 104],
+};
+
+/**
+ * Streak achievements: for each milestone, the date it was first reached (or null).
+ * Daily habits count scheduled days in a row; weekly habits count weeks that met the target,
+ * dated by the check-in that completed the week.
+ */
+function streakMilestones(habit, doneSet, today) {
+  const weekly = habit.frequency === 'weekly';
+  const thresholds = weekly ? MILESTONES.weeks : MILESTONES.days;
+  const reached = new Map();
+  const note = (run, date) => {
+    for (const t of thresholds) if (run >= t && !reached.has(t)) reached.set(t, date);
+  };
+  if (doneSet.size) {
+    const start = [...doneSet].sort()[0];
+    if (weekly) {
+      const target = Math.max(1, habit.target_per_week || 1);
+      let run = 0;
+      for (let ws = weekStart(start); ws <= weekStart(today); ws = addDays(ws, 7)) {
+        let n = 0;
+        let metOn = null;
+        for (let i = 0; i < 7; i++) {
+          const d = addDays(ws, i);
+          if (doneSet.has(d) && d <= today) { n++; if (n === target) metOn = d; }
+        }
+        if (metOn) { run++; note(run, metOn); } else if (ws < weekStart(today)) run = 0;
+      }
+    } else {
+      let run = 0;
+      for (let d = start; d <= today; d = addDays(d, 1)) {
+        if (!isScheduled(habit, d)) continue;
+        if (doneSet.has(d)) { run++; note(run, d); } else if (d !== today) run = 0;
+      }
+    }
+  }
+  return thresholds.map((t) => ({ threshold: t, unit: weekly ? 'weeks' : 'days', date: reached.get(t) || null }));
+}
+
 module.exports = {
+  isScheduled,
+  streakMilestones,
+  MILESTONES,
   computeBestStreak,
   rateInRange,
   byWeekday,
